@@ -8,6 +8,7 @@
 import Foundation
 import AVFoundation
 import Vision
+import CoreImage
 
 // MARK: - Session manager (detect rectangles and forward quad)
 final class CameraSessionManager: NSObject {
@@ -24,7 +25,10 @@ final class CameraSessionManager: NSObject {
     // simple stability heuristic state
     private var lastMatchTime: Date?
     private let stableThreshold: TimeInterval = 0.35 // how long quad must match the guide
+    private var lastStableObservation: VNRectangleObservation?
 
+    private var isCapturing = false
+    
     // callbacks
     var onDetectedQuad: ((Quadrilateral?, Bool) -> Void)?
 
@@ -150,7 +154,10 @@ final class CameraSessionManager: NSObject {
                 if let last = self.lastMatchTime {
                     if Date().timeIntervalSince(last) >= self.stableThreshold {
                         // stable match -> ready to capture
+                        self.updateStableObservation(obs)
                         self.onDetectedQuad?(quad, true)
+                        
+                        self.capturePhoto()
                     } else {
                         self.onDetectedQuad?(quad, false)
                     }
@@ -162,6 +169,66 @@ final class CameraSessionManager: NSObject {
             } else {
                 self.lastMatchTime = nil
                 self.onDetectedQuad?(quad, false)
+            }
+        }
+    }
+    
+    func capturePhoto() {
+        let settings = AVCapturePhotoSettings()
+        photoOutput.capturePhoto(with: settings, delegate: self)
+    }
+    
+    private func updateStableObservation(_ obs: VNRectangleObservation?) {
+        if let obs = obs {
+            self.lastStableObservation = obs
+        }
+    }
+    
+    private func warpImage(_ ciImage: CIImage, with observation: VNRectangleObservation, in previewLayer: CALayer?) -> CIImage {
+        // Convert normalized points to image pixel coordinates
+        func imagePoint(from normalized: CGPoint) -> CGPoint {
+            let capturePoint = CGPoint(x: normalized.x, y: 1 - normalized.y)
+            return VNImagePointForNormalizedPoint(capturePoint, Int(ciImage.extent.width), Int(ciImage.extent.height))
+        }
+        
+        let tl = imagePoint(from: observation.topLeft)
+        let tr = imagePoint(from: observation.topRight)
+        let br = imagePoint(from: observation.bottomRight)
+        let bl = imagePoint(from: observation.bottomLeft)
+        
+        let filter = CIFilter(name: "CIPerspectiveCorrection")
+        filter?.setValue(ciImage, forKey: kCIInputImageKey)
+        filter?.setValue(CIVector(cgPoint: tl), forKey: "inputTopLeft")
+        filter?.setValue(CIVector(cgPoint: tr), forKey: "inputTopRight")
+        filter?.setValue(CIVector(cgPoint: br), forKey: "inputBottomRight")
+        filter?.setValue(CIVector(cgPoint: bl), forKey: "inputBottomLeft")
+        
+        return filter?.outputImage ?? ciImage
+    }
+}
+
+extension CameraSessionManager: AVCapturePhotoCaptureDelegate {
+    func photoOutput(_ output: AVCapturePhotoOutput, didFinishProcessingPhoto photo: AVCapturePhoto, error: (any Error)?) {
+        if isCapturing { return }
+        isCapturing = true
+        
+        defer { isCapturing = false }
+        
+        guard error == nil,
+              let cgImage = photo.cgImageRepresentation() else {
+            debugPrint("Error capturing photo: \(error?.localizedDescription ?? "unknown error")")
+            return
+        }
+        
+        let ciImage = CIImage(cgImage: cgImage)
+        
+        if let obs = lastStableObservation,
+           let preview = previewView {
+            let wraped = warpImage(ciImage, with: obs, in: previewView?.previewLayer)
+            
+            // Send warped image back to SwiftUI
+            DispatchQueue.main.async {
+                debugPrint("Warp image ready: \(wraped.extent.size)")
             }
         }
     }
