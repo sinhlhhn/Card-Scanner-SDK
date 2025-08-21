@@ -9,6 +9,7 @@ import Foundation
 import AVFoundation
 import Vision
 import CoreImage
+import UIKit
 
 // MARK: - Session manager (detect rectangles and forward quad)
 final class CameraSessionManager: NSObject {
@@ -31,8 +32,9 @@ final class CameraSessionManager: NSObject {
     
     // callbacks
     var onDetectedQuad: ((Quadrilateral?, Bool) -> Void)?
+    var onCaptured: ((UIImage) -> Void)?
 
-    // outputs for capture (left for later if you want to auto capture)
+    // auto capture
     private let photoOutput = AVCapturePhotoOutput()
 
     init(previewView: CameraPreviewView) {
@@ -112,13 +114,6 @@ final class CameraSessionManager: NSObject {
         rectangleRequest.quadratureTolerance = 20.0
     }
 
-    // convert device orientation to Vision orientation (simplified for portrait-back camera)
-    private func currentImageOrientation() -> CGImagePropertyOrientation {
-        // If you support portrait-only you can leave .right (common for back camera)
-        // If you support rotation, map UIDevice orientation -> CGImagePropertyOrientation here.
-        return .up
-    }
-
     private func handleRectangles(request: VNRequest, error: Error?) {
         defer { requestInFlight = false }
         guard let results = request.results as? [VNRectangleObservation], let obs = results.first, let view = previewView else {
@@ -139,7 +134,6 @@ final class CameraSessionManager: NSObject {
         let quad = Quadrilateral(topLeft: tl, topRight: tr, bottomRight: br, bottomLeft: bl)
 
         DispatchQueue.main.async {
-            self.previewView?.drawDetectedQuad(quad)
 
             // compare detected bounding box with guide rect (iou)
             guard let guide = self.previewView?.guideRect else {
@@ -148,9 +142,10 @@ final class CameraSessionManager: NSObject {
             }
             let detectedBox = quad.boundingBox
             let iou = detectedBox.iou(with: guide)
-            let isMatch = iou > 0.55 // tune this threshold for tighter/looser matching
+            let isMatch = iou > 0.65 // tune this threshold for tighter/looser matching
 
             if isMatch {
+                self.previewView?.drawDetectedQuad(quad)
                 if let last = self.lastMatchTime {
                     if Date().timeIntervalSince(last) >= self.stableThreshold {
                         // stable match -> ready to capture
@@ -167,6 +162,7 @@ final class CameraSessionManager: NSObject {
                     self.onDetectedQuad?(quad, false)
                 }
             } else {
+                self.previewView?.drawDetectedQuad(nil)
                 self.lastMatchTime = nil
                 self.onDetectedQuad?(quad, false)
             }
@@ -175,6 +171,11 @@ final class CameraSessionManager: NSObject {
     
     func capturePhoto() {
         let settings = AVCapturePhotoSettings()
+        
+        if let photoOutputVideoConnection = photoOutput.connection(with: .video) {
+            photoOutputVideoConnection.videoOrientation = AVCaptureVideoOrientation.portrait
+        }
+        
         photoOutput.capturePhoto(with: settings, delegate: self)
     }
     
@@ -184,7 +185,7 @@ final class CameraSessionManager: NSObject {
         }
     }
     
-    private func warpImage(_ ciImage: CIImage, with observation: VNRectangleObservation, in previewLayer: CALayer?) -> CIImage {
+    private func warpImage(_ ciImage: CIImage, with observation: VNRectangleObservation) -> CIImage {
         // Convert normalized points to image pixel coordinates
         func imagePoint(from normalized: CGPoint) -> CGPoint {
             let capturePoint = CGPoint(x: normalized.x, y: 1 - normalized.y)
@@ -212,23 +213,26 @@ extension CameraSessionManager: AVCapturePhotoCaptureDelegate {
         if isCapturing { return }
         isCapturing = true
         
-        defer { isCapturing = false }
-        
         guard error == nil,
               let cgImage = photo.cgImageRepresentation() else {
             debugPrint("Error capturing photo: \(error?.localizedDescription ?? "unknown error")")
+            isCapturing = false
             return
         }
         
         let ciImage = CIImage(cgImage: cgImage)
         
-        if let obs = lastStableObservation,
-           let preview = previewView {
-            let wraped = warpImage(ciImage, with: obs, in: previewView?.previewLayer)
+        if let obs = lastStableObservation {
+            let wraped = warpImage(ciImage, with: obs)
             
-            // Send warped image back to SwiftUI
-            DispatchQueue.main.async {
-                debugPrint("Warp image ready: \(wraped.extent.size)")
+            let context = CIContext()
+            if let cgWrapped = context.createCGImage(wraped, from: wraped.extent) {
+                let image = UIImage(cgImage: cgWrapped)
+                // Send warped image back to SwiftUI
+                DispatchQueue.main.async {
+                    debugPrint("capture image: \(image.size)")
+                    self.onCaptured?(image)
+                }
             }
         }
     }
@@ -245,9 +249,9 @@ extension CameraSessionManager: AVCaptureVideoDataOutputSampleBufferDelegate {
             requestInFlight = false
             return
         }
-
-        let orientation = currentImageOrientation()
-        let requestHandler = VNImageRequestHandler(cvPixelBuffer: pixelBuffer, orientation: orientation, options: [:])
+        
+        // The orientation must be `up` for the portrait camera
+        let requestHandler = VNImageRequestHandler(cvPixelBuffer: pixelBuffer, orientation: .up, options: [:])
         DispatchQueue.main.async {
             do {
                 try requestHandler.perform([self.rectangleRequest])

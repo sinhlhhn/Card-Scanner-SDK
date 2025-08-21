@@ -11,6 +11,7 @@ import SwiftUI
 struct CameraView: UIViewRepresentable {
     // callback: quad in view coords, and whether it is stable & aligned
     var onDetectedQuad: (Quadrilateral?, Bool) -> Void
+    var onCaptured: ((UIImage) -> Void)
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
 
@@ -20,6 +21,9 @@ struct CameraView: UIViewRepresentable {
         // forward detections
         context.coordinator.sessionManager?.onDetectedQuad = { quad, stable in
             DispatchQueue.main.async { self.onDetectedQuad(quad, stable) }
+        }
+        context.coordinator.sessionManager?.onCaptured = { image in
+            DispatchQueue.main.async { self.onCaptured(image) }
         }
         return preview
     }

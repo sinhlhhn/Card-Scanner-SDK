@@ -27,9 +27,9 @@ struct Quadrilateral {
         let height = yMax - yMin
         
         let rect = CGRect(x: xMin, y: yMin, width: width, height: height)
-        debugPrint("xs: ", xs)
-        debugPrint("ys: ", ys)
-        debugPrint("boundingBox: ", rect)
+//        debugPrint("xs: ", xs)
+//        debugPrint("ys: ", ys)
+//        debugPrint("boundingBox: ", rect)
         return rect
     }
 
